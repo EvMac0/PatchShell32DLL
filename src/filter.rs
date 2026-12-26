@@ -36,6 +36,74 @@ const PROLOGUE_PATTERN: &[Option<u8>] = &[
 
 pub const PROLOGUE_PATTERN_LEN: usize = 25;
 
+/// Length of the code part of the custom-text stub (before the UTF-16 data).
+pub const CUSTOM_TEXT_STUB_PREFIX_LEN: usize = 28;
+
+/// Code part of the stub that copies an embedded UTF-16 string into the
+/// destination buffer passed in RCX and returns.
+///
+///   lea rdx, [rip + 0x15]   ; -> string at stub + 0x1C
+/// loop:
+///   mov ax, word ptr [rdx]
+///   mov word ptr [rcx], ax
+///   add rdx, 2
+///   add rcx, 2
+///   test ax, ax
+///   jne loop
+///   ret
+///   int3                     ; padding to offset 0x1C
+const CUSTOM_TEXT_STUB_PREFIX: [u8; CUSTOM_TEXT_STUB_PREFIX_LEN] = [
+    0x48, 0x8D, 0x15, 0x15, 0x00, 0x00, 0x00, // lea rdx, [rip + 0x15]
+    0x66, 0x8B, 0x02, // mov ax, word ptr [rdx]
+    0x66, 0x89, 0x01, // mov word ptr [rcx], ax
+    0x48, 0x83, 0xC2, 0x02, // add rdx, 2
+    0x48, 0x83, 0xC1, 0x02, // add rcx, 2
+    0x66, 0x85, 0xC0, // test ax, ax
+    0x75, 0xED, // jne loop
+    0xC3, // ret
+    0xCC, // padding
+];
+
+/// Maximum text length in UTF-16 code units that fits into `function_size`
+/// bytes together with the stub prefix and the terminating NUL.
+pub fn custom_text_max_units(function_size: usize) -> usize {
+    (function_size.saturating_sub(CUSTOM_TEXT_STUB_PREFIX_LEN) / 2).saturating_sub(1)
+}
+
+/// Builds a replacement for shell32!CDesktopWatermark::s_GetTestModeString.
+/// The whole original function is overwritten by the stub, the UTF-16LE text
+/// and 0xCC padding up to `function_size`.
+pub fn build_custom_text_stub(text: &str, function_size: usize) -> Result<Vec<u8>, String> {
+    if text.contains('\0') {
+        return Err("custom text must not contain NUL characters".to_string());
+    }
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let max_units = custom_text_max_units(function_size);
+    if units.len() > max_units {
+        return Err(format!(
+            "custom text is too long: {} UTF-16 code units, maximum is {max_units}",
+            units.len()
+        ));
+    }
+
+    let mut image = vec![0xCCu8; function_size];
+    image[..CUSTOM_TEXT_STUB_PREFIX_LEN].copy_from_slice(&CUSTOM_TEXT_STUB_PREFIX);
+    let string_offset = CUSTOM_TEXT_STUB_PREFIX_LEN;
+    for (i, unit) in units.iter().enumerate() {
+        let pos = string_offset + i * 2;
+        image[pos..pos + 2].copy_from_slice(&unit.to_le_bytes());
+    }
+    let nul_pos = string_offset + units.len() * 2;
+    image[nul_pos..nul_pos + 2].copy_from_slice(&0u16.to_le_bytes());
+    Ok(image)
+}
+
+/// Returns true if `bytes` start with the custom-text stub prefix.
+pub fn is_custom_text_stub(bytes: &[u8]) -> bool {
+    bytes.len() >= CUSTOM_TEXT_STUB_PREFIX_LEN
+        && bytes[..CUSTOM_TEXT_STUB_PREFIX_LEN] == CUSTOM_TEXT_STUB_PREFIX
+}
+
 /// Builds the x64 filter that replaces ntdll!NtQuerySystemInformation.
 ///
 /// Assembly:
@@ -174,5 +242,29 @@ mod tests {
             0x4C, 0x8B, 0xD1, 0xB8, 0x36, 0x00, 0x00, 0x00, 0xF6, 0x04, 0x25, 0x08,
         ];
         assert_eq!(hooked_filter_address(&original), None);
+    }
+
+    #[test]
+    fn custom_text_stub_embeds_utf16_string() {
+        let image = build_custom_text_stub("My Test", 267).unwrap();
+        assert_eq!(image.len(), 267);
+        assert!(is_custom_text_stub(&image));
+        assert_eq!(&image[..7], &[0x48, 0x8D, 0x15, 0x15, 0x00, 0x00, 0x00]);
+        assert_eq!(&image[26..28], &[0xC3, 0xCC]);
+        let expected: Vec<u8> = "My Test\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(&image[28..28 + expected.len()], expected.as_slice());
+        assert!(image[28 + expected.len()..].iter().all(|&b| b == 0xCC));
+    }
+
+    #[test]
+    fn custom_text_length_is_limited_by_function_size() {
+        // (267 - 28) / 2 - 1 = 118
+        assert_eq!(custom_text_max_units(267), 118);
+        assert!(build_custom_text_stub(&"A".repeat(118), 267).is_ok());
+        assert!(build_custom_text_stub(&"A".repeat(119), 267).is_err());
+        assert!(build_custom_text_stub("bad\0text", 267).is_err());
     }
 }

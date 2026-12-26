@@ -1,31 +1,123 @@
-//! Locating the shell32 watermark check and applying/removing the ntdll hook.
+//! Locating the shell32 watermark check and applying/removing the hooks.
 
 use std::ptr::{null, null_mut};
 use std::time::Duration;
 
 use crate::filter::{
-    build_absolute_jump, build_filter_stub, hooked_filter_address, matches_prologue,
-    matches_prologue_at, PROLOGUE_PATTERN_LEN,
+    build_absolute_jump, build_custom_text_stub, build_filter_stub, custom_text_max_units,
+    hooked_filter_address, is_custom_text_stub, matches_prologue, matches_prologue_at,
+    CUSTOM_TEXT_STUB_PREFIX_LEN, PROLOGUE_PATTERN_LEN,
 };
 use crate::process::{
-    alloc_remote, free_remote, protect_remote, read_remote, suspend_process_threads, write_remote,
-    Target,
+    alloc_remote, free_remote, protect_remote, read_local, read_remote, suspend_process_threads,
+    write_remote, Target,
 };
 use crate::winapi::*;
 
-// Known shell32.dll RVA from Windows 11 26100.9949.
+// Known shell32.dll RVAs from Windows 11 26100.9949.
 const KNOWN_TEST_SIGNING_RVA: u32 = 0x0010_2748;
 // At +0x34 there is: 48 FF 15 <disp32>  (call qword ptr [shell32!__imp_NtQuerySystemInformation])
 const CALL_TO_NTQUERY_OFFSET: usize = 0x34;
 // Return address after that 7-byte call.
 const RETURN_AFTER_CALL_OFFSET: u32 = 0x3B;
+
+// CDesktopWatermark::s_GetTestModeString(buf) — fills the first watermark line.
+const KNOWN_TEST_MODE_STRING_RVA: u32 = 0x0006_7088;
+const TEST_MODE_STRING_FUNC_SIZE: usize = 267;
+const TEST_MODE_STRING_PROLOGUE: &[u8] = &[
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x40, 0x33,
+];
+
 const FILTER_FREE_DELAY: Duration = Duration::from_secs(5);
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct PatchOptions {
     pub dry_run: bool,
     pub refresh: bool,
+    /// If set, replace the "Test Mode" line with this text instead of hiding
+    /// the whole watermark.
+    pub text: Option<String>,
 }
+
+// ---------------------------------------------------------------------------
+// State inspection helpers
+// ---------------------------------------------------------------------------
+
+enum NtdllHookState {
+    Original,
+    Hooked(usize),
+}
+
+fn ntdll_hook_state(target: &Target) -> Result<NtdllHookState, String> {
+    let process = target.process.handle();
+    let mut stub = [0u8; 24];
+    read_remote(process, target.query_addr, &mut stub)?;
+
+    if stub[..12] == target.local_stub[..12] {
+        return Ok(NtdllHookState::Original);
+    }
+    if let Some(filter_addr) = hooked_filter_address(&stub) {
+        return Ok(NtdllHookState::Hooked(filter_addr));
+    }
+    Err(format!(
+        "unexpected ntdll!NtQuerySystemInformation bytes at 0x{:X}: {}; \
+         expected our 12-byte hook or the original stub",
+        target.query_addr,
+        hex(&stub[..12])
+    ))
+}
+
+/// Returns `(remote address, pristine local function bytes, custom stub installed)`.
+fn custom_text_patch_state(target: &Target) -> Result<(usize, Vec<u8>, bool), String> {
+    let process = target.process.handle();
+    let address = target.shell32_base + KNOWN_TEST_MODE_STRING_RVA as usize;
+    let original = read_local(address, TEST_MODE_STRING_FUNC_SIZE);
+    if original.len() < TEST_MODE_STRING_PROLOGUE.len()
+        || original[..TEST_MODE_STRING_PROLOGUE.len()] != *TEST_MODE_STRING_PROLOGUE
+    {
+        return Err(format!(
+            "unsupported shell32.dll build: unexpected CDesktopWatermark::s_GetTestModeString \
+             prologue at RVA 0x{KNOWN_TEST_MODE_STRING_RVA:X}"
+        ));
+    }
+
+    let mut prefix = [0u8; CUSTOM_TEXT_STUB_PREFIX_LEN];
+    read_remote(process, address, &mut prefix)?;
+    if is_custom_text_stub(&prefix) {
+        return Ok((address, original, true));
+    }
+    if prefix[..] != original[..CUSTOM_TEXT_STUB_PREFIX_LEN] {
+        return Err(format!(
+            "unexpected CDesktopWatermark::s_GetTestModeString bytes at 0x{address:X}: {}",
+            hex(&prefix)
+        ));
+    }
+    Ok((address, original, false))
+}
+
+/// Writes code/data into a remote process: makes the range RWX, writes,
+/// flushes the instruction cache, restores the previous page protection.
+fn write_remote_code(process: HANDLE, address: usize, bytes: &[u8]) -> Result<(), String> {
+    let old_protect = protect_remote(process, address, bytes.len(), PAGE_EXECUTE_READWRITE)?;
+    if let Err(error) = write_remote(process, address, bytes) {
+        let _ = protect_remote(process, address, bytes.len(), old_protect);
+        return Err(error);
+    }
+    if unsafe { FlushInstructionCache(process, address as LPCVOID, bytes.len()) } == 0 {
+        println!(
+            "[!] warning: FlushInstructionCache failed: {}",
+            last_error()
+        );
+    }
+    if let Err(error) = protect_remote(process, address, bytes.len(), old_protect) {
+        println!("[!] warning: could not restore page protection: {error}");
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// shell32 watermark call lookup
+// ---------------------------------------------------------------------------
 
 fn find_watermark_return_rva(target: &Target) -> Result<u32, String> {
     let process = target.process.handle();
@@ -49,9 +141,8 @@ fn find_watermark_return_rva(target: &Target) -> Result<u32, String> {
     let mut image = vec![0u8; 0x20_0000];
     read_remote(process, shell32_base, &mut image)?;
 
-    let pattern_len = PROLOGUE_PATTERN_LEN;
-    if image.len() >= pattern_len {
-        for offset in 0..=(image.len() - pattern_len) {
+    if image.len() >= PROLOGUE_PATTERN_LEN {
+        for offset in 0..=(image.len() - PROLOGUE_PATTERN_LEN) {
             if !matches_prologue_at(&image, offset) {
                 continue;
             }
@@ -72,6 +163,10 @@ fn find_watermark_return_rva(target: &Target) -> Result<u32, String> {
          around RVA 0x{KNOWN_TEST_SIGNING_RVA:X} and pattern scan failed"
     ))
 }
+
+// ---------------------------------------------------------------------------
+// Desktop repaint
+// ---------------------------------------------------------------------------
 
 fn refresh_desktop() {
     unsafe {
@@ -116,26 +211,41 @@ fn refresh_desktop() {
     }
 }
 
-pub fn apply(target: &Target, options: PatchOptions) -> Result<(), String> {
+// ---------------------------------------------------------------------------
+// Apply: hide whole watermark via ntdll hook
+// ---------------------------------------------------------------------------
+
+pub fn apply(target: &Target, options: &PatchOptions) -> Result<(), String> {
+    if let Some(text) = options.text.as_deref() {
+        return apply_custom_text(target, options, text);
+    }
+
     let process = target.process.handle();
     let pid = target.pid;
     let remote_query_addr = target.query_addr;
 
+    match ntdll_hook_state(target)? {
+        NtdllHookState::Hooked(filter_addr) => {
+            println!(
+                "[*] ntdll!NtQuerySystemInformation in pid {pid} is already hooked \
+                 (filter at 0x{filter_addr:X}); use --undo to remove it, or restart explorer.exe"
+            );
+            return Ok(());
+        }
+        NtdllHookState::Original => {}
+    }
+
+    // Refuse to stack the ntdll hook on top of the custom-text patch.
+    if let Ok((_, _, true)) = custom_text_patch_state(target) {
+        return Err(
+            "the custom Test Mode text patch is already installed; run --undo before applying \
+             the hide-watermark patch"
+                .to_string(),
+        );
+    }
+
     let mut stub = [0u8; 24];
     read_remote(process, remote_query_addr, &mut stub)?;
-    if let Some(filter_addr) = hooked_filter_address(&stub) {
-        println!(
-            "[*] ntdll!NtQuerySystemInformation in pid {pid} is already hooked \
-             (filter at 0x{filter_addr:X}); use --undo to remove it, or restart explorer.exe"
-        );
-        return Ok(());
-    }
-    if stub[0..3] != [0x4C, 0x8B, 0xD1] || stub[3] != 0xB8 {
-        return Err(format!(
-            "unexpected ntdll!NtQuerySystemInformation stub at 0x{remote_query_addr:X}: {}",
-            hex(&stub[..12])
-        ));
-    }
     let syscall_number = u32::from_le_bytes([stub[4], stub[5], stub[6], stub[7]]);
     println!(
         "[+] ntdll!NtQuerySystemInformation @ 0x{:X} (RVA 0x{:X}), syscall=0x{:X}",
@@ -181,35 +291,9 @@ pub fn apply(target: &Target, options: PatchOptions) -> Result<(), String> {
     // 2. Patch the entry of ntdll!NtQuerySystemInformation with
     //    "mov rax, filter_addr; jmp rax".
     let patch = build_absolute_jump(filter_addr_usize as u64);
-    let old_protect = match protect_remote(
-        process,
-        remote_query_addr,
-        patch.len(),
-        PAGE_EXECUTE_READWRITE,
-    ) {
-        Ok(old) => old,
-        Err(error) => {
-            let _ = free_remote(process, filter_addr);
-            return Err(error);
-        }
-    };
-
-    if let Err(error) = write_remote(process, remote_query_addr, &patch) {
-        let _ = protect_remote(process, remote_query_addr, patch.len(), old_protect);
+    if let Err(error) = write_remote_code(process, remote_query_addr, &patch) {
         let _ = free_remote(process, filter_addr);
         return Err(error);
-    }
-
-    if unsafe { FlushInstructionCache(process, remote_query_addr as LPCVOID, patch.len()) } == 0 {
-        println!(
-            "[!] warning: FlushInstructionCache failed: {}",
-            last_error()
-        );
-    }
-    if let Err(error) = protect_remote(process, remote_query_addr, patch.len(), old_protect) {
-        // The patch is already in place and references the filter allocation,
-        // so do NOT free the filter here.
-        println!("[!] warning: could not restore ntdll page protection: {error}");
     }
 
     let mut verify = [0u8; 12];
@@ -247,35 +331,43 @@ pub fn apply(target: &Target, options: PatchOptions) -> Result<(), String> {
     Ok(())
 }
 
-pub fn undo(target: &Target, options: PatchOptions) -> Result<(), String> {
+// ---------------------------------------------------------------------------
+// Apply: custom text instead of "Test Mode"
+// ---------------------------------------------------------------------------
+
+fn apply_custom_text(target: &Target, options: &PatchOptions, text: &str) -> Result<(), String> {
     let process = target.process.handle();
     let pid = target.pid;
-    let remote_query_addr = target.query_addr;
-    let local_stub = &target.local_stub;
 
-    let mut stub = [0u8; 24];
-    read_remote(process, remote_query_addr, &mut stub)?;
+    match ntdll_hook_state(target)? {
+        NtdllHookState::Hooked(filter_addr) => {
+            return Err(format!(
+                "the ntdll hook is already installed (filter at 0x{filter_addr:X}); \
+                 run --undo before applying custom text"
+            ));
+        }
+        NtdllHookState::Original => {}
+    }
 
-    if stub[..12] == local_stub[..12] {
-        println!("[*] ntdll!NtQuerySystemInformation is not patched (original stub present)");
+    let (address, original, installed) = custom_text_patch_state(target)?;
+    if installed {
+        println!(
+            "[*] custom Test Mode text patch is already installed at 0x{address:X}; \
+             use --undo to remove it, or restart explorer.exe"
+        );
         return Ok(());
     }
 
-    let filter_addr = match hooked_filter_address(&stub) {
-        Some(address) => address,
-        None => {
-            return Err(format!(
-                "unexpected ntdll!NtQuerySystemInformation bytes at 0x{remote_query_addr:X}: {}; \
-                 expected our 12-byte hook or the original stub",
-                hex(&stub[..12])
-            ));
-        }
-    };
-
-    println!("[*] our hook is installed: filter stub at 0x{filter_addr:X}");
+    let max_units = custom_text_max_units(TEST_MODE_STRING_FUNC_SIZE);
+    let image = build_custom_text_stub(text, TEST_MODE_STRING_FUNC_SIZE)?;
+    let units = text.encode_utf16().count();
     println!(
-        "[*] original 12 bytes to restore: {}",
-        hex(&local_stub[..12])
+        "[+] custom Test Mode text: {text:?} ({units} UTF-16 code units, maximum {max_units})"
+    );
+    println!(
+        "[+] shell32!CDesktopWatermark::s_GetTestModeString @ 0x{address:X} (RVA 0x{:X}), \
+         overwrite {} bytes",
+        KNOWN_TEST_MODE_STRING_RVA, TEST_MODE_STRING_FUNC_SIZE
     );
 
     if options.dry_run {
@@ -283,65 +375,156 @@ pub fn undo(target: &Target, options: PatchOptions) -> Result<(), String> {
         return Ok(());
     }
 
-    // Stop explorer threads while restoring the original prologue.
     let suspended = suspend_process_threads(pid)?;
     println!("[*] suspended {} thread(s)", suspended.handles.len());
 
-    let old_protect = protect_remote(process, remote_query_addr, 12, PAGE_EXECUTE_READWRITE)?;
-    if let Err(error) = write_remote(process, remote_query_addr, &local_stub[..12]) {
-        let _ = protect_remote(process, remote_query_addr, 12, old_protect);
-        return Err(error);
-    }
+    write_remote_code(process, address, &image)?;
 
-    if unsafe { FlushInstructionCache(process, remote_query_addr as LPCVOID, 12) } == 0 {
-        println!(
-            "[!] warning: FlushInstructionCache failed: {}",
-            last_error()
-        );
-    }
-    if let Err(error) = protect_remote(process, remote_query_addr, 12, old_protect) {
-        println!("[!] warning: could not restore ntdll page protection: {error}");
-    }
-
-    let mut verify = [0u8; 12];
-    match read_remote(process, remote_query_addr, &mut verify) {
-        Ok(()) if verify[..] == local_stub[..12] => {
-            println!("[+] original stub restored: {}", hex(&verify));
-        }
-        Ok(()) => {
+    let mut verify = vec![0u8; image.len()];
+    match read_remote(process, address, &mut verify) {
+        Ok(()) if verify == image => {
             println!(
-                "[!] warning: read-back differs: {} (expected {})",
-                hex(&verify),
-                hex(&local_stub[..12])
+                "[+] s_GetTestModeString patched: {} bytes (stub + UTF-16 text)",
+                image.len()
             );
         }
-        Err(error) => println!("[!] warning: could not verify restore: {error}"),
+        Ok(()) => println!("[!] warning: read-back of s_GetTestModeString differs"),
+        Err(error) => println!("[!] warning: could not verify patch: {error}"),
+    }
+
+    // Sanity check that the pristine local function is still what we expect.
+    if original.len() != TEST_MODE_STRING_FUNC_SIZE {
+        println!(
+            "[!] warning: unexpected local function size {}",
+            original.len()
+        );
     }
 
     drop(suspended);
     println!("[*] explorer threads resumed");
 
-    // Repaint immediately: the original stub is already restored, so the
-    // refresh no longer goes through the filter.
+    if options.refresh {
+        refresh_desktop();
+    } else {
+        println!("[*] --no-refresh: trigger a desktop repaint manually (Win+D / wallpaper change)");
+    }
+
+    println!(
+        "[done] custom text should replace the Test Mode line after the desktop repaint. \
+         Restart explorer.exe to revert."
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Undo
+// ---------------------------------------------------------------------------
+
+pub fn undo(target: &Target, options: &PatchOptions) -> Result<(), String> {
+    let process = target.process.handle();
+    let pid = target.pid;
+    let remote_query_addr = target.query_addr;
+    let local_stub = &target.local_stub;
+
+    let ntdll_filter = match ntdll_hook_state(target)? {
+        NtdllHookState::Original => None,
+        NtdllHookState::Hooked(filter_addr) => Some(filter_addr),
+    };
+    let (custom_address, custom_original, custom_installed) = custom_text_patch_state(target)?;
+
+    if ntdll_filter.is_none() && !custom_installed {
+        println!("[*] no patch is installed (original ntdll and s_GetTestModeString present)");
+        return Ok(());
+    }
+
+    if let Some(filter_addr) = ntdll_filter {
+        println!("[*] our ntdll hook is installed: filter stub at 0x{filter_addr:X}");
+        println!(
+            "[*] original 12 bytes to restore: {}",
+            hex(&local_stub[..12])
+        );
+    }
+    if custom_installed {
+        println!(
+            "[*] custom Test Mode text patch is installed at 0x{custom_address:X} (RVA 0x{:X})",
+            KNOWN_TEST_MODE_STRING_RVA
+        );
+        println!(
+            "[*] original {} bytes of s_GetTestModeString will be restored",
+            TEST_MODE_STRING_FUNC_SIZE
+        );
+    }
+
+    if options.dry_run {
+        println!("[*] dry-run: no process memory was modified");
+        return Ok(());
+    }
+
+    // Stop explorer threads while restoring the original code.
+    let suspended = suspend_process_threads(pid)?;
+    println!("[*] suspended {} thread(s)", suspended.handles.len());
+
+    if ntdll_filter.is_some() {
+        write_remote_code(process, remote_query_addr, &local_stub[..12])?;
+
+        let mut verify = [0u8; 12];
+        match read_remote(process, remote_query_addr, &mut verify) {
+            Ok(()) if verify[..] == local_stub[..12] => {
+                println!("[+] original ntdll stub restored: {}", hex(&verify));
+            }
+            Ok(()) => {
+                println!(
+                    "[!] warning: read-back differs: {} (expected {})",
+                    hex(&verify),
+                    hex(&local_stub[..12])
+                );
+            }
+            Err(error) => println!("[!] warning: could not verify restore: {error}"),
+        }
+    }
+
+    if custom_installed {
+        write_remote_code(process, custom_address, &custom_original)?;
+
+        let mut verify = vec![0u8; custom_original.len()];
+        match read_remote(process, custom_address, &mut verify) {
+            Ok(()) if verify == custom_original => {
+                println!(
+                    "[+] original s_GetTestModeString restored ({} bytes)",
+                    custom_original.len()
+                );
+            }
+            Ok(()) => println!("[!] warning: read-back of s_GetTestModeString differs"),
+            Err(error) => println!("[!] warning: could not verify restore: {error}"),
+        }
+    }
+
+    drop(suspended);
+    println!("[*] explorer threads resumed");
+
+    // Repaint immediately: the original code is already restored, so the
+    // refresh no longer goes through the hook/filter.
     if options.refresh {
         refresh_desktop();
     }
 
-    // Give any thread that was suspended inside the filter time to finish
-    // the syscall and return before the filter page is released.
-    println!(
-        "[*] waiting {} s before freeing filter page at 0x{filter_addr:X}...",
-        FILTER_FREE_DELAY.as_secs()
-    );
-    std::thread::sleep(FILTER_FREE_DELAY);
+    if let Some(filter_addr) = ntdll_filter {
+        // Give any thread that was suspended inside the filter time to finish
+        // the syscall and return before the filter page is released.
+        println!(
+            "[*] waiting {} s before freeing filter page at 0x{filter_addr:X}...",
+            FILTER_FREE_DELAY.as_secs()
+        );
+        std::thread::sleep(FILTER_FREE_DELAY);
 
-    match free_remote(process, filter_addr as LPVOID) {
-        Ok(()) => println!("[+] filter page at 0x{filter_addr:X} freed"),
-        Err(error) => println!("[!] warning: {error}"),
+        match free_remote(process, filter_addr as LPVOID) {
+            Ok(()) => println!("[+] filter page at 0x{filter_addr:X} freed"),
+            Err(error) => println!("[!] warning: {error}"),
+        }
     }
 
     println!(
-        "[done] hook removed and filter memory released; the test-signing watermark should \
+        "[done] hook removed and original code restored; the test-signing watermark should \
          return after the desktop repaint."
     );
     Ok(())

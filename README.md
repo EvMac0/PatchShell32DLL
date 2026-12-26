@@ -142,22 +142,31 @@ Binary: `target\release\patch-shell32-watermark.exe`.
 # Do not trigger a repaint (e.g. for Spotlight/video wallpaper)
 .\target\release\patch-shell32-watermark.exe --no-refresh
 
-# Undo the patch and restore the original ntdll!NtQuerySystemInformation stub
+# Undo the patch and restore the original ntdll stub / shell32 s_GetTestModeString
 .\target\release\patch-shell32-watermark.exe --undo
 
 # Validate undo without writing to memory
 .\target\release\patch-shell32-watermark.exe --undo --dry-run
+
+# Keep the watermark but replace "Test Mode" with custom text (max 118 UTF-16 code units)
+.\target\release\patch-shell32-watermark.exe --text "Custom Test Mode"
 ```
 
-`--undo` detects the hook by the first bytes of `NtQuerySystemInformation`
-(`mov rax, <filter>; jmp rax`), suspends the threads, restores the original
-12 bytes of the stub from the local `ntdll.dll`, flushes the instruction cache,
-resumes the threads, immediately repaints the desktop (the original stub is
-already restored, so the repaint bypasses the filter), then waits 5 seconds
-(to let any thread suspended inside the filter finish `syscall` and leave the
-filter) and frees the filter page with `VirtualFreeEx`.
+`--text` does not install the ntdll hook. Instead it overwrites
+`shell32!CDesktopWatermark::s_GetTestModeString` (RVA `0x67088`, 267 bytes on
+26100.9949) with a small stub and an embedded UTF-16LE string. The product
+name and build lines are left untouched. The maximum text length is
+`(267 - 28) / 2 - 1 = 118` UTF-16 code units (narrow ASCII characters count as
+one unit).
 
-`--dry-run` on an already patched `explorer.exe` reports that the hook is
+`--undo` detects either patch (ntdll hook, custom-text stub, or both):
+suspends the threads, restores the original bytes from the local
+`ntdll.dll`/`shell32.dll`, flushes the instruction cache, resumes the threads
+and immediately repaints the desktop. For the ntdll hook it then waits
+5 seconds (to let any thread suspended inside the filter finish `syscall` and
+leave the filter) and frees the filter page with `VirtualFreeEx`.
+
+`--dry-run` on an already patched `explorer.exe` reports that the patch is
 already installed; `--undo --dry-run` shows what would be restored.
 
 ## Limitations

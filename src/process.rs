@@ -180,8 +180,18 @@ pub fn local_module_base(module_name: &str) -> Result<usize, String> {
 }
 
 // ---------------------------------------------------------------------------
-// Remote memory helpers
+// Memory helpers
 // ---------------------------------------------------------------------------
+
+/// Reads bytes from our own address space (used to get pristine code from
+/// locally mapped system DLLs).
+pub fn read_local(address: usize, size: usize) -> Vec<u8> {
+    let mut buffer = vec![0u8; size];
+    unsafe {
+        std::ptr::copy_nonoverlapping(address as *const u8, buffer.as_mut_ptr(), size);
+    }
+    buffer
+}
 
 pub fn read_remote(process: HANDLE, address: usize, buffer: &mut [u8]) -> Result<(), String> {
     let mut read = 0usize;

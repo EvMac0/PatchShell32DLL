@@ -35,20 +35,24 @@ struct Args {
     dry_run: bool,
     no_refresh: bool,
     undo: bool,
+    text: Option<String>,
 }
 
 fn usage() {
     println!(
-        "patch-shell32-watermark - hide/restore the Windows test-signing watermark until explorer restarts\n\
+        "patch-shell32-watermark - hide/change/restore the Windows Test Mode watermark until explorer restarts\n\
          \n\
          USAGE:\n\
          \x20 patch-shell32-watermark [--pid <PID>] [--dry-run] [--no-refresh] [--undo]\n\
+         \x20 patch-shell32-watermark --text <TEXT> [--pid <PID>] [--dry-run] [--no-refresh]\n\
          \n\
          OPTIONS:\n\
          \x20 --pid <PID>     Patch/undo this process instead of the desktop shell process\n\
          \x20 --dry-run       Validate addresses/bytes and print planned changes, write nothing\n\
          \x20 --no-refresh    Do not trigger a desktop repaint after patching/undoing\n\
-         \x20 --undo          Restore the original ntdll!NtQuerySystemInformation stub\n\
+         \x20 --text <TEXT>   Replace the \"Test Mode\" line with custom text (max 118 UTF-16\n\
+         \x20                 code units); patches shell32 s_GetTestModeString instead of ntdll\n\
+         \x20 --undo          Restore the original ntdll stub / shell32 s_GetTestModeString\n\
          \x20 -h, --help      Show this help"
     );
 }
@@ -59,6 +63,7 @@ fn parse_args() -> Result<Args, String> {
         dry_run: false,
         no_refresh: false,
         undo: false,
+        text: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -70,6 +75,12 @@ fn parse_args() -> Result<Args, String> {
             "--dry-run" => args.dry_run = true,
             "--no-refresh" => args.no_refresh = true,
             "--undo" | "--restore" => args.undo = true,
+            "--text" => {
+                let value = it
+                    .next()
+                    .ok_or_else(|| "--text requires a value".to_string())?;
+                args.text = Some(value);
+            }
             "--pid" => {
                 let value = it
                     .next()
@@ -82,6 +93,9 @@ fn parse_args() -> Result<Args, String> {
             }
             other => return Err(format!("unknown argument: {other} (use --help)")),
         }
+    }
+    if args.undo && args.text.is_some() {
+        return Err("--undo cannot be combined with --text".to_string());
     }
     Ok(args)
 }
@@ -141,12 +155,13 @@ fn run() -> Result<(), String> {
     let options = PatchOptions {
         dry_run: args.dry_run,
         refresh: !args.no_refresh,
+        text: args.text,
     };
 
     if args.undo {
-        patch::undo(&target, options)
+        patch::undo(&target, &options)
     } else {
-        patch::apply(&target, options)
+        patch::apply(&target, &options)
     }
 }
 
