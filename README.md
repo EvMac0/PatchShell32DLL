@@ -9,6 +9,20 @@ It patches neither `explorer.exe` nor `shell32.dll` on disk: it modifies the
 memory of the `explorer.exe` process by installing an inline hook on
 `ntdll!NtQuerySystemInformation`.
 
+## Screenshots
+
+Default test-signing watermark (bottom-right corner, time only — no date/folders):
+
+![Default Test Mode watermark](img/01-default-watermark.png)
+
+All three lines hidden via the ntdll hook:
+
+![Hidden watermark](img/02-hidden-watermark.png)
+
+First line replaced via `--text "PlainText :D"` (product and build lines untouched):
+
+![Custom Test Mode text](img/03-custom-text.png)
+
 ## Project layout
 
 ```text

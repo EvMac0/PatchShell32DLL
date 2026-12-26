@@ -8,6 +8,20 @@
 Патчится не `explorer.exe` и не `shell32.dll` на диске, а память процесса
 `explorer.exe`: ставится inline-хук на `ntdll!NtQuerySystemInformation`.
 
+## Скриншоты
+
+Штатный watermark тестового режима (правый нижний угол, время без даты и без папок):
+
+![Штатный водяной знак тестового режима](img/01-default-watermark.png)
+
+Все три строки скрыты через ntdll-хук:
+
+![Watermark скрыт](img/02-hidden-watermark.png)
+
+Первая строка заменена через `--text "PlainText :D"` (имя продукта и билд не тронуты):
+
+![Кастомный текст Test Mode](img/03-custom-text.png)
+
 ## Структура проекта
 
 ```text
