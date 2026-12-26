@@ -1,166 +1,172 @@
+English | [Русский](README.ru.md)
+
 # patch-shell32-watermark
 
-Утилита на Rust (Windows x64), которая убирает водяной знак тестового режима
-(«Тестовый режим / Windows 11 Pro / Build ...») до перезапуска `explorer.exe`.
+A Rust tool (Windows x64) that removes the test-signing desktop watermark
+("Test Mode / Windows 11 Pro / Build ...") until `explorer.exe` restarts.
 
-Патчится не `explorer.exe` и не `shell32.dll` на диске, а память процесса
-`explorer.exe`: ставится inline-хук на `ntdll!NtQuerySystemInformation`.
+It patches neither `explorer.exe` nor `shell32.dll` on disk: it modifies the
+memory of the `explorer.exe` process by installing an inline hook on
+`ntdll!NtQuerySystemInformation`.
 
-## Структура проекта
+## Project layout
 
 ```text
 src/
-├── main.rs      // CLI и верхнеуровневый сценарий
-├── winapi.rs    // FFI-типы, константы, extern "system", last_error/wide/hex
-├── process.rs   // Target, PID, базы модулей, память, потоки
-├── filter.rs    // генерация asm-фильтра/jump, распознавание stub-ов, unit-тесты
-└── patch.rs     // поиск watermark-вызова, apply, undo, перерисовка рабочего стола
+├── main.rs      // CLI and top-level orchestration
+├── winapi.rs    // FFI types, constants, extern "system", last_error/wide/hex
+├── process.rs   // Target, PID, module bases, memory helpers, thread suspension
+├── filter.rs    // asm filter/jump generation, stub recognition, unit tests
+└── patch.rs     // watermark call lookup, apply, undo, desktop repaint
 ```
 
-## Как это работает
+## How it works
 
-`shell32!CDesktopWatermark::s_IsTestSigningEnabled` вызывает
-`NtQuerySystemInformation(SystemCodeIntegrityInformation = 103)` и проверяет
-биты `TESTSIGN (0x2)` и `DEBUGMODE (0x80)` в `CodeIntegrityOptions`.
+`shell32!CDesktopWatermark::s_IsTestSigningEnabled` calls
+`NtQuerySystemInformation(SystemCodeIntegrityInformation = 103)` and checks the
+`TESTSIGN (0x2)` and `DEBUGMODE (0x80)` bits in `CodeIntegrityOptions`.
 
-1. PID процесса получается через `GetShellWindow()` +
-   `GetWindowThreadProcessId()` (fallback: `FindWindowW("Progman", NULL)` и
-   `FindWindowW("Shell_TrayWnd", ...)`). `GetShellWindow()` возвращает окно
-   рабочего стола shell, поэтому при нескольких `explorer.exe` (окна папок)
-   выбирается именно процесс-владелец рабочего стола. Toolhelp32 для PID не
-   используется; путь к образу цели печатается для проверки.
-2. Базы `ntdll.dll` и `shell32.dll` не сканируются в целевом процессе:
-   системные DLL — это разделяемые image sections, и их ASLR-база выбирается
-   один раз на загрузку ОС, поэтому она одинакова во всех процессах.
-   `shell32.dll` при необходимости загружается локально (`LoadLibraryW`), и
-   локальный `HMODULE` используется как база в explorer.
-3. Находится `ntdll!NtQuerySystemInformation`, из его stub-а читается номер
-   syscall (`0x36` для 26100) и адрес возврата вызова из
-   `shell32!CDesktopWatermark::s_IsTestSigningEnabled`
-   (`shell32 + 0x102783` для 26100.9949).
-4. Потоки explorer перечисляются через Toolhelp32 snapshot и приостанавливаются
-   через `SuspendThread` / возобновляются через `ResumeThread`.
-5. В explorer выделяется исполняемая страница и туда пишется 49-байтный фильтр:
-   - выполняет оригинальный `syscall`;
-   - если класс равен `103`, а адрес возврата совпадает с вызовом из
-     `s_IsTestSigningEnabled`, очищает биты `0x2` и `0x80` в
+1. The target PID is obtained via `GetShellWindow()` +
+   `GetWindowThreadProcessId()` (fallback: `FindWindowW("Progman", NULL)` and
+   `FindWindowW("Shell_TrayWnd", ...)`). `GetShellWindow()` returns the shell's
+   desktop window, so when multiple `explorer.exe` processes exist (folder
+   windows), the desktop-shell process is selected. Toolhelp32 is not used for
+   the PID; the target image path is printed for verification.
+2. `ntdll.dll` and `shell32.dll` bases are not enumerated in the target
+   process: system DLLs are shared image sections whose ASLR base is chosen
+   once per boot, so they have the same base in every process. `shell32.dll`
+   is loaded locally with `LoadLibraryW` if needed, and the local `HMODULE` is
+   used as the base in `explorer.exe`.
+3. `ntdll!NtQuerySystemInformation` is resolved; its stub provides the syscall
+   number (`0x36` on 26100), and the return address of the call from
+   `shell32!CDesktopWatermark::s_IsTestSigningEnabled` is located
+   (`shell32 + 0x102783` on 26100.9949).
+4. `explorer.exe` threads are enumerated via a Toolhelp32 snapshot, suspended
+   with `SuspendThread`, and resumed with `ResumeThread`.
+5. An executable page is allocated inside `explorer.exe` and a 49-byte filter
+   is written there:
+   - it performs the original `syscall`;
+   - if the class is `103` and the return address matches the call from
+     `s_IsTestSigningEnabled`, it clears bits `0x2` and `0x80` in
      `CodeIntegrityOptions`;
-   - для всех остальных вызовов возвращает результат без изменений.
-6. Патчится вход `NtQuerySystemInformation` на `mov rax, filter; jmp rax`.
-7. Сбрасывается кэш инструкций и провоцируется перерисовка рабочего стола
-   (`RedrawWindow` + переприменение текущих обоев).
+   - all other calls return the original result unchanged.
+6. The entry point of `NtQuerySystemInformation` is patched with
+   `mov rax, filter; jmp rax`.
+7. The instruction cache is flushed and a desktop repaint is triggered
+   (`RedrawWindow` + re-applying the current wallpaper).
 
-Перезапуск `explorer.exe` (или перезагрузка) возвращает оригинальный код.
+Restarting `explorer.exe` (or rebooting) restores the original code.
 
-## Зачем нужен syscall ID
+## Why the syscall ID is needed
 
-`ntdll!NtQuerySystemInformation` — это не обычная функция, которая сама
-реализует запрос. Это тонкая обёртка (syscall stub), которая переключает
-процессор в ядро:
+`ntdll!NtQuerySystemInformation` is not a regular function that implements the
+request itself. It is a thin wrapper (syscall stub) that switches the CPU into
+kernel mode:
 
 ```asm
-mov r10, rcx          ; первый аргумент по соглашению syscall
-mov eax, 0x36         ; номер системного вызова NtQuerySystemInformation
-syscall               ; вход в ядро
-ret                   ; возврат в user mode
+mov r10, rcx          ; first argument per the syscall convention
+mov eax, 0x36         ; NtQuerySystemInformation system service number
+syscall               ; enter the kernel
+ret                   ; return to user mode
 ```
 
-Ядро определяет, какую функцию вызвать, по номеру в `EAX`. Номер syscall
-зависит от версии Windows и не является частью стабильного ABI. Поэтому при
-построении фильтра нужно взять именно тот номер, который прописан в stub-е
-целевой `ntdll.dll` (в этой сборке `0x36`). Иначе фильтр выполнил бы не тот
-системный вызов и вернул бы мусор/упал.
+The kernel selects the function to call from the number in `EAX`. Syscall
+numbers depend on the Windows version and are not part of a stable ABI.
+Therefore the filter must use the exact number encoded in the target
+`ntdll.dll` stub (`0x36` in this build); otherwise it would invoke a different
+system service and return garbage or crash.
 
-## Что делает сгенерированный asm-фильтр
+## What the generated asm filter does
 
-Фильтр получает управление вместо начала `NtQuerySystemInformation`, когда
-вызывающий код сделал `call [IAT]`:
+The filter takes control instead of the beginning of `NtQuerySystemInformation`
+when the caller executes `call [IAT]`:
 
 ```asm
-push rcx                 ; сохранить SystemInformationClass
-push rdx                 ; сохранить указатель на выходной буфер
-mov r10, rcx             ; подготовить первый аргумент для syscall
-mov eax, 0x36            ; номер syscall NtQuerySystemInformation
-syscall                  ; обычный вызов ядра, результат (NTSTATUS) в RAX
-pop rdx                  ; восстановить буфер
-pop r10                  ; R10 = исходный класс информации
+push rcx                 ; save SystemInformationClass
+push rdx                 ; save the output buffer pointer
+mov r10, rcx             ; prepare the first syscall argument
+mov eax, 0x36            ; NtQuerySystemInformation syscall number
+syscall                  ; normal kernel call, NTSTATUS is returned in RAX
+pop rdx                  ; restore the buffer
+pop r10                  ; R10 = original information class
 
 test eax, eax            ; NTSTATUS < 0?
-js done                  ; ошибка — ничего не меняем
+js done                  ; error: leave the buffer untouched
 
 cmp r10d, 103            ; SystemCodeIntegrityInformation?
-jne done                 ; другой класс — вернуть как есть
+jne done                 ; other class: return as is
 
-mov r11, <return_addr>   ; ожидаемый адрес возврата shell32+0x102783
-cmp qword ptr [rsp], r11 ; вызов из s_IsTestSigningEnabled?
-jne done                 ; другой вызывающий — не вмешиваться
+mov r11, <return_addr>   ; expected return address: shell32 + 0x102783
+cmp qword ptr [rsp], r11 ; call from s_IsTestSigningEnabled?
+jne done                 ; other caller: do not interfere
 
-and dword ptr [rdx+4], 0xFFFFFF7D ; очистить биты TESTSIGN(0x2) и DEBUGMODE(0x80)
+and dword ptr [rdx+4], 0xFFFFFF7D ; clear TESTSIGN(0x2) and DEBUGMODE(0x80)
 done:
-ret                      ; вернуться в вызывающий код
+ret                      ; return to the caller
 ```
 
-Ключевые моменты:
+Key points:
 
-- `syscall` портит `rcx`, `r11` и `rax`, поэтому аргументы `rcx`/`rdx`
-  сохраняются на стеке и восстанавливаются;
-- `[rsp]` в фильтре — это адрес возврата из `call qword ptr [shell32 IAT]`,
-  то есть `shell32 + 0x102783`;
-- фильтр не подменяет результат для других вызовов `NtQuerySystemInformation`
-  в explorer: только для запроса класса `103` из конкретной функции watermark;
-- исходный stub `NtQuerySystemInformation` затирается на
-  `mov rax, <filter>; jmp rax`, поэтому фильтр сам выполняет `syscall` и не
-  нуждается в оригинальном прологе.
+- `syscall` clobbers `rcx`, `r11`, and `rax`, so the `rcx`/`rdx` arguments are
+  saved on the stack and restored;
+- `[rsp]` inside the filter is the return address from
+  `call qword ptr [shell32 IAT]`, i.e. `shell32 + 0x102783`;
+- the filter does not alter results of other `NtQuerySystemInformation` calls
+  in `explorer.exe`: only the class `103` query from the specific watermark
+  function is modified;
+- the original `NtQuerySystemInformation` stub is overwritten with
+  `mov rax, <filter>; jmp rax`, so the filter executes `syscall` itself and
+  does not need the original prologue.
 
-## Сборка
+## Build
 
 ```powershell
 cd PatchShell32DLL
 cargo build --release
 ```
 
-Бинарник: `target\release\patch-shell32-watermark.exe`.
+Binary: `target\release\patch-shell32-watermark.exe`.
 
-## Использование
+## Usage
 
 ```powershell
-# Проверить адреса/байты, ничего не записывать
+# Validate addresses/bytes without writing anything
 .\target\release\patch-shell32-watermark.exe --dry-run
 
-# Применить патч к explorer, владеющему рабочим столом
+# Apply the patch to the explorer process that owns the desktop
 .\target\release\patch-shell32-watermark.exe
 
-# Применить к конкретному PID
+# Apply to a specific PID
 .\target\release\patch-shell32-watermark.exe --pid 1234
 
-# Не провоцировать перерисовку (например, если обои — Spotlight/видео)
+# Do not trigger a repaint (e.g. for Spotlight/video wallpaper)
 .\target\release\patch-shell32-watermark.exe --no-refresh
 
-# Отменить патч и вернуть оригинальный stub ntdll!NtQuerySystemInformation
+# Undo the patch and restore the original ntdll!NtQuerySystemInformation stub
 .\target\release\patch-shell32-watermark.exe --undo
 
-# Проверить отмену без записи в память
+# Validate undo without writing to memory
 .\target\release\patch-shell32-watermark.exe --undo --dry-run
 ```
 
-`--undo` находит хук по первым байтам `NtQuerySystemInformation`
-(`mov rax, <filter>; jmp rax`), приостанавливает потоки, восстанавливает
-исходные 12 байт stub-а из локальной `ntdll.dll`, сбрасывает кэш инструкций,
-возобновляет потоки, сразу перерисовывает рабочий стол (оригинальный stub уже
-восстановлен, поэтому перерисовка идёт мимо фильтра), затем ждёт 5 секунд
-(чтобы поток, приостановленный внутри фильтра, успел завершить `syscall` и
-выйти из фильтра) и освобождает страницу фильтра через `VirtualFreeEx`.
+`--undo` detects the hook by the first bytes of `NtQuerySystemInformation`
+(`mov rax, <filter>; jmp rax`), suspends the threads, restores the original
+12 bytes of the stub from the local `ntdll.dll`, flushes the instruction cache,
+resumes the threads, immediately repaints the desktop (the original stub is
+already restored, so the repaint bypasses the filter), then waits 5 seconds
+(to let any thread suspended inside the filter finish `syscall` and leave the
+filter) and frees the filter page with `VirtualFreeEx`.
 
-После применения `--dry-run` на уже пропатченном explorer сообщит, что хук уже
-установлен; `--undo --dry-run` покажет, что будет восстановлено.
+`--dry-run` on an already patched `explorer.exe` reports that the hook is
+already installed; `--undo --dry-run` shows what would be restored.
 
-## Ограничения
+## Limitations
 
-- Только Windows x64.
-- Смещения и сигнатура проверяются для `shell32.dll` 10.0.26100.9949; для
-  другой версии есть fallback-поиск по сигнатуре функции, но гарантии для
-  будущих сборок нет.
-- Если explorer защищён политикой/EDR или в процессе нельзя выделить
-  исполняемую память (ACG/CIG), утилита вернёт ошибку.
-- Патч действует только до перезапуска `explorer.exe`.
-- Утилита не меняет другие watermark (например, «Активация Windows»).
+- Windows x64 only.
+- Offsets and the signature are validated for `shell32.dll` 10.0.26100.9949;
+  other versions fall back to a function signature scan, but no guarantee is
+  made for future builds.
+- If `explorer.exe` is protected by policy/EDR or executable memory cannot be
+  allocated in the process (ACG/CIG), the tool returns an error.
+- The patch only lasts until `explorer.exe` restarts.
+- The tool does not affect other watermarks (e.g. "Activate Windows").
