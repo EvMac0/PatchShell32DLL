@@ -159,6 +159,13 @@ name and build lines are left untouched. The maximum text length is
 `(267 - 28) / 2 - 1 = 118` UTF-16 code units (narrow ASCII characters count as
 one unit).
 
+The function is located robustly: first the known RVA is validated
+(prologue, `.pdata` function size, and a reference to string resource ID
+`0x8140`); if that fails, executable sections of the locally mapped
+`shell32.dll` are scanned for the function prologue, and every candidate is
+validated the same way. The function size used for the stub and for undo is
+taken from the local module's `.pdata`, not hardcoded.
+
 `--undo` detects either patch (ntdll hook, custom-text stub, or both):
 suspends the threads, restores the original bytes from the local
 `ntdll.dll`/`shell32.dll`, flushes the instruction cache, resumes the threads

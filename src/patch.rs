@@ -22,11 +22,13 @@ const CALL_TO_NTQUERY_OFFSET: usize = 0x34;
 const RETURN_AFTER_CALL_OFFSET: u32 = 0x3B;
 
 // CDesktopWatermark::s_GetTestModeString(buf) — fills the first watermark line.
+// Known RVA for 26100.9949; other builds are located by signature scan.
 const KNOWN_TEST_MODE_STRING_RVA: u32 = 0x0006_7088;
-const TEST_MODE_STRING_FUNC_SIZE: usize = 267;
 const TEST_MODE_STRING_PROLOGUE: &[u8] = &[
     0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x40, 0x33,
 ];
+// Resource string ID "Test Mode" / "Тестовый режим" referenced by the function.
+const TEST_MODE_STRING_ID: u32 = 0x8140;
 
 const FILTER_FREE_DELAY: Duration = Duration::from_secs(5);
 
@@ -67,32 +69,200 @@ fn ntdll_hook_state(target: &Target) -> Result<NtdllHookState, String> {
     ))
 }
 
-/// Returns `(remote address, pristine local function bytes, custom stub installed)`.
-fn custom_text_patch_state(target: &Target) -> Result<(usize, Vec<u8>, bool), String> {
-    let process = target.process.handle();
-    let address = target.shell32_base + KNOWN_TEST_MODE_STRING_RVA as usize;
-    let original = read_local(address, TEST_MODE_STRING_FUNC_SIZE);
-    if original.len() < TEST_MODE_STRING_PROLOGUE.len()
-        || original[..TEST_MODE_STRING_PROLOGUE.len()] != *TEST_MODE_STRING_PROLOGUE
-    {
+fn read_u16_le(bytes: &[u8], offset: usize) -> Option<u16> {
+    let raw = bytes.get(offset..offset + 2)?;
+    Some(u16::from_le_bytes([raw[0], raw[1]]))
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
+    let raw = bytes.get(offset..offset + 4)?;
+    Some(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
+}
+
+/// Returns `(RVA, size)` of executable sections of a locally mapped module.
+fn local_executable_sections(module_base: usize) -> Result<Vec<(u32, usize)>, String> {
+    let dos = read_local(module_base, 0x40);
+    if dos.len() < 0x40 || &dos[0..2] != b"MZ" {
+        return Err("local shell32.dll: invalid DOS header".to_string());
+    }
+    let pe_offset = read_u32_le(&dos, 0x3C).ok_or("truncated DOS header")? as usize;
+
+    let nt = read_local(module_base + pe_offset, 0x18);
+    if nt.len() < 0x18 || &nt[0..4] != b"PE\0\0" {
+        return Err("local shell32.dll: invalid PE header".to_string());
+    }
+    let number_of_sections = read_u16_le(&nt, 6).ok_or("truncated COFF header")? as usize;
+    let optional_header_size = read_u16_le(&nt, 20).ok_or("truncated COFF header")? as usize;
+    if number_of_sections == 0 || number_of_sections > 96 {
         return Err(format!(
-            "unsupported shell32.dll build: unexpected CDesktopWatermark::s_GetTestModeString \
-             prologue at RVA 0x{KNOWN_TEST_MODE_STRING_RVA:X}"
+            "local shell32.dll: suspicious number of sections {number_of_sections}"
         ));
     }
 
+    let sections_offset = pe_offset + 24 + optional_header_size;
+    let raw_sections = read_local(module_base + sections_offset, number_of_sections * 40);
+    let mut sections = Vec::new();
+    for entry in raw_sections.chunks_exact(40) {
+        let virtual_size = read_u32_le(entry, 8).unwrap_or(0) as usize;
+        let virtual_address = read_u32_le(entry, 12).unwrap_or(0);
+        let raw_size = read_u32_le(entry, 16).unwrap_or(0) as usize;
+        let characteristics = read_u32_le(entry, 36).unwrap_or(0);
+        let size = if virtual_size != 0 {
+            virtual_size
+        } else {
+            raw_size
+        };
+        if characteristics & 0x2000_0000 != 0 && size != 0 {
+            sections.push((virtual_address, size));
+        }
+    }
+    if sections.is_empty() {
+        return Err("local shell32.dll: no executable sections found".to_string());
+    }
+    Ok(sections)
+}
+
+/// Looks up the RUNTIME_FUNCTION entry in the local module's `.pdata` and
+/// returns the function size in bytes.
+fn local_function_size(module_base: usize, function_rva: u32) -> Result<usize, String> {
+    let dos = read_local(module_base, 0x40);
+    if dos.len() < 0x40 || &dos[0..2] != b"MZ" {
+        return Err("local shell32.dll: invalid DOS header".to_string());
+    }
+    let pe_offset = read_u32_le(&dos, 0x3C).ok_or("truncated DOS header")? as usize;
+
+    let nt = read_local(module_base + pe_offset, 0x100);
+    if nt.len() < 0x100 || &nt[0..4] != b"PE\0\0" {
+        return Err("local shell32.dll: invalid PE header".to_string());
+    }
+    let optional_header = 24usize;
+    let magic = read_u16_le(&nt, optional_header).ok_or("truncated optional header")?;
+    if magic != 0x20B {
+        return Err(format!(
+            "local shell32.dll: unsupported optional header magic 0x{magic:X}"
+        ));
+    }
+    let data_directory = optional_header + 112;
+    let exception_dir = data_directory + 3 * 8;
+    let pdata_rva = read_u32_le(&nt, exception_dir).ok_or("truncated data directory")?;
+    let pdata_size =
+        read_u32_le(&nt, exception_dir + 4).ok_or("truncated data directory")? as usize;
+    if pdata_rva == 0 || pdata_size < 12 {
+        return Err("local shell32.dll: no .pdata exception directory".to_string());
+    }
+
+    let pdata = read_local(module_base + pdata_rva as usize, pdata_size);
+    for entry in pdata.chunks_exact(12) {
+        let begin = read_u32_le(entry, 0).unwrap_or(0);
+        let end = read_u32_le(entry, 4).unwrap_or(0);
+        if begin == function_rva && end > begin {
+            return Ok((end - begin) as usize);
+        }
+    }
+    Err(format!(
+        "local shell32.dll: RVA 0x{function_rva:X} was not found in .pdata"
+    ))
+}
+
+fn function_references_string_id(function_bytes: &[u8], id: u32) -> bool {
+    let needle = id.to_le_bytes();
+    function_bytes.windows(needle.len()).any(|w| w == needle)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TestModeFunction {
+    rva: u32,
+    address: usize,
+    size: usize,
+}
+
+fn validate_test_mode_candidate(
+    target: &Target,
+    rva: u32,
+    prefix: &[u8],
+) -> Option<TestModeFunction> {
+    if prefix.len() < TEST_MODE_STRING_PROLOGUE.len()
+        || prefix[..TEST_MODE_STRING_PROLOGUE.len()] != *TEST_MODE_STRING_PROLOGUE
+    {
+        return None;
+    }
+    let size = local_function_size(target.shell32_base, rva).ok()?;
+    if size < CUSTOM_TEXT_STUB_PREFIX_LEN + 2 {
+        return None;
+    }
+    let address = target.shell32_base + rva as usize;
+    let function_bytes = read_local(address, size);
+    if !function_references_string_id(&function_bytes, TEST_MODE_STRING_ID) {
+        return None;
+    }
+    Some(TestModeFunction { rva, address, size })
+}
+
+/// Locates CDesktopWatermark::s_GetTestModeString:
+///   1. known RVA for 26100.9949 (validated prologue + string ID + .pdata size);
+///   2. fallback: scan executable sections of local shell32.dll for the
+///      prologue, then validate function size via .pdata and that the function
+///      references resource string ID 0x8140 ("Test Mode").
+fn locate_test_mode_string(target: &Target) -> Result<TestModeFunction, String> {
+    let base = target.shell32_base;
+
+    // Fast path: known RVA.
+    if let Ok(size) = local_function_size(base, KNOWN_TEST_MODE_STRING_RVA) {
+        if size >= TEST_MODE_STRING_PROLOGUE.len() {
+            let candidate = read_local(base + KNOWN_TEST_MODE_STRING_RVA as usize, size);
+            if let Some(function) =
+                validate_test_mode_candidate(target, KNOWN_TEST_MODE_STRING_RVA, &candidate)
+            {
+                return Ok(function);
+            }
+        }
+    }
+
+    // Signature scan over executable sections.
+    for (section_rva, section_size) in local_executable_sections(base)? {
+        let bytes = read_local(base + section_rva as usize, section_size);
+        if bytes.len() < TEST_MODE_STRING_PROLOGUE.len() {
+            continue;
+        }
+        for offset in 0..=(bytes.len() - TEST_MODE_STRING_PROLOGUE.len()) {
+            if bytes[offset..offset + TEST_MODE_STRING_PROLOGUE.len()] != *TEST_MODE_STRING_PROLOGUE
+            {
+                continue;
+            }
+            let Some(rva) = section_rva.checked_add(offset as u32) else {
+                continue;
+            };
+            if let Some(function) = validate_test_mode_candidate(target, rva, &bytes[offset..]) {
+                return Ok(function);
+            }
+        }
+    }
+
+    Err(format!(
+        "unsupported shell32.dll build: cannot locate CDesktopWatermark::s_GetTestModeString \
+         (known RVA 0x{KNOWN_TEST_MODE_STRING_RVA:X} and signature scan failed)"
+    ))
+}
+
+/// Returns `(function site, pristine local function bytes, custom stub installed)`.
+fn custom_text_patch_state(target: &Target) -> Result<(TestModeFunction, Vec<u8>, bool), String> {
+    let process = target.process.handle();
+    let function = locate_test_mode_string(target)?;
+    let original = read_local(function.address, function.size);
+
     let mut prefix = [0u8; CUSTOM_TEXT_STUB_PREFIX_LEN];
-    read_remote(process, address, &mut prefix)?;
+    read_remote(process, function.address, &mut prefix)?;
     if is_custom_text_stub(&prefix) {
-        return Ok((address, original, true));
+        return Ok((function, original, true));
     }
     if prefix[..] != original[..CUSTOM_TEXT_STUB_PREFIX_LEN] {
         return Err(format!(
-            "unexpected CDesktopWatermark::s_GetTestModeString bytes at 0x{address:X}: {}",
+            "unexpected CDesktopWatermark::s_GetTestModeString bytes at 0x{:X}: {}",
+            function.address,
             hex(&prefix)
         ));
     }
-    Ok((address, original, false))
+    Ok((function, original, false))
 }
 
 /// Writes code/data into a remote process: makes the range RWX, writes,
@@ -349,25 +519,26 @@ fn apply_custom_text(target: &Target, options: &PatchOptions, text: &str) -> Res
         NtdllHookState::Original => {}
     }
 
-    let (address, original, installed) = custom_text_patch_state(target)?;
+    let (function, _original, installed) = custom_text_patch_state(target)?;
     if installed {
         println!(
-            "[*] custom Test Mode text patch is already installed at 0x{address:X}; \
-             use --undo to remove it, or restart explorer.exe"
+            "[*] custom Test Mode text patch is already installed at 0x{:X} (RVA 0x{:X}); \
+             use --undo to remove it, or restart explorer.exe",
+            function.address, function.rva
         );
         return Ok(());
     }
 
-    let max_units = custom_text_max_units(TEST_MODE_STRING_FUNC_SIZE);
-    let image = build_custom_text_stub(text, TEST_MODE_STRING_FUNC_SIZE)?;
+    let max_units = custom_text_max_units(function.size);
+    let image = build_custom_text_stub(text, function.size)?;
     let units = text.encode_utf16().count();
     println!(
         "[+] custom Test Mode text: {text:?} ({units} UTF-16 code units, maximum {max_units})"
     );
     println!(
-        "[+] shell32!CDesktopWatermark::s_GetTestModeString @ 0x{address:X} (RVA 0x{:X}), \
+        "[+] shell32!CDesktopWatermark::s_GetTestModeString @ 0x{:X} (RVA 0x{:X}), \
          overwrite {} bytes",
-        KNOWN_TEST_MODE_STRING_RVA, TEST_MODE_STRING_FUNC_SIZE
+        function.address, function.rva, function.size
     );
 
     if options.dry_run {
@@ -378,10 +549,10 @@ fn apply_custom_text(target: &Target, options: &PatchOptions, text: &str) -> Res
     let suspended = suspend_process_threads(pid)?;
     println!("[*] suspended {} thread(s)", suspended.handles.len());
 
-    write_remote_code(process, address, &image)?;
+    write_remote_code(process, function.address, &image)?;
 
     let mut verify = vec![0u8; image.len()];
-    match read_remote(process, address, &mut verify) {
+    match read_remote(process, function.address, &mut verify) {
         Ok(()) if verify == image => {
             println!(
                 "[+] s_GetTestModeString patched: {} bytes (stub + UTF-16 text)",
@@ -390,14 +561,6 @@ fn apply_custom_text(target: &Target, options: &PatchOptions, text: &str) -> Res
         }
         Ok(()) => println!("[!] warning: read-back of s_GetTestModeString differs"),
         Err(error) => println!("[!] warning: could not verify patch: {error}"),
-    }
-
-    // Sanity check that the pristine local function is still what we expect.
-    if original.len() != TEST_MODE_STRING_FUNC_SIZE {
-        println!(
-            "[!] warning: unexpected local function size {}",
-            original.len()
-        );
     }
 
     drop(suspended);
@@ -430,7 +593,7 @@ pub fn undo(target: &Target, options: &PatchOptions) -> Result<(), String> {
         NtdllHookState::Original => None,
         NtdllHookState::Hooked(filter_addr) => Some(filter_addr),
     };
-    let (custom_address, custom_original, custom_installed) = custom_text_patch_state(target)?;
+    let (custom_function, custom_original, custom_installed) = custom_text_patch_state(target)?;
 
     if ntdll_filter.is_none() && !custom_installed {
         println!("[*] no patch is installed (original ntdll and s_GetTestModeString present)");
@@ -446,12 +609,12 @@ pub fn undo(target: &Target, options: &PatchOptions) -> Result<(), String> {
     }
     if custom_installed {
         println!(
-            "[*] custom Test Mode text patch is installed at 0x{custom_address:X} (RVA 0x{:X})",
-            KNOWN_TEST_MODE_STRING_RVA
+            "[*] custom Test Mode text patch is installed at 0x{:X} (RVA 0x{:X})",
+            custom_function.address, custom_function.rva
         );
         println!(
             "[*] original {} bytes of s_GetTestModeString will be restored",
-            TEST_MODE_STRING_FUNC_SIZE
+            custom_function.size
         );
     }
 
@@ -484,10 +647,10 @@ pub fn undo(target: &Target, options: &PatchOptions) -> Result<(), String> {
     }
 
     if custom_installed {
-        write_remote_code(process, custom_address, &custom_original)?;
+        write_remote_code(process, custom_function.address, &custom_original)?;
 
         let mut verify = vec![0u8; custom_original.len()];
-        match read_remote(process, custom_address, &mut verify) {
+        match read_remote(process, custom_function.address, &mut verify) {
             Ok(()) if verify == custom_original => {
                 println!(
                     "[+] original s_GetTestModeString restored ({} bytes)",
