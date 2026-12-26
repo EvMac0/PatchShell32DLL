@@ -3,10 +3,12 @@
 use std::ptr::{null, null_mut};
 use std::time::Duration;
 
+use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind};
+
 use crate::filter::{
     build_absolute_jump, build_custom_text_stub, build_filter_stub, custom_text_max_units,
     hooked_filter_address, is_custom_text_stub, matches_prologue, matches_prologue_at,
-    CUSTOM_TEXT_STUB_PREFIX_LEN, PROLOGUE_PATTERN_LEN,
+    parse_syscall_stub, CUSTOM_TEXT_STUB_PREFIX_LEN, PROLOGUE_PATTERN_LEN,
 };
 use crate::process::{
     alloc_remote, free_remote, protect_remote, read_local, read_remote, suspend_process_threads,
@@ -22,11 +24,9 @@ const CALL_TO_NTQUERY_OFFSET: usize = 0x34;
 const RETURN_AFTER_CALL_OFFSET: u32 = 0x3B;
 
 // CDesktopWatermark::s_GetTestModeString(buf) — fills the first watermark line.
-// Known RVA for 26100.9949; other builds are located by signature scan.
+// Known RVA for 26100.9949; other builds are located by decoding .pdata
+// functions and looking for the LoadStringW(0x8140) call pattern.
 const KNOWN_TEST_MODE_STRING_RVA: u32 = 0x0006_7088;
-const TEST_MODE_STRING_PROLOGUE: &[u8] = &[
-    0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x40, 0x33,
-];
 // Resource string ID "Test Mode" / "Тестовый режим" referenced by the function.
 const TEST_MODE_STRING_ID: u32 = 0x8140;
 
@@ -79,52 +79,7 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
 }
 
-/// Returns `(RVA, size)` of executable sections of a locally mapped module.
-fn local_executable_sections(module_base: usize) -> Result<Vec<(u32, usize)>, String> {
-    let dos = read_local(module_base, 0x40);
-    if dos.len() < 0x40 || &dos[0..2] != b"MZ" {
-        return Err("local shell32.dll: invalid DOS header".to_string());
-    }
-    let pe_offset = read_u32_le(&dos, 0x3C).ok_or("truncated DOS header")? as usize;
-
-    let nt = read_local(module_base + pe_offset, 0x18);
-    if nt.len() < 0x18 || &nt[0..4] != b"PE\0\0" {
-        return Err("local shell32.dll: invalid PE header".to_string());
-    }
-    let number_of_sections = read_u16_le(&nt, 6).ok_or("truncated COFF header")? as usize;
-    let optional_header_size = read_u16_le(&nt, 20).ok_or("truncated COFF header")? as usize;
-    if number_of_sections == 0 || number_of_sections > 96 {
-        return Err(format!(
-            "local shell32.dll: suspicious number of sections {number_of_sections}"
-        ));
-    }
-
-    let sections_offset = pe_offset + 24 + optional_header_size;
-    let raw_sections = read_local(module_base + sections_offset, number_of_sections * 40);
-    let mut sections = Vec::new();
-    for entry in raw_sections.chunks_exact(40) {
-        let virtual_size = read_u32_le(entry, 8).unwrap_or(0) as usize;
-        let virtual_address = read_u32_le(entry, 12).unwrap_or(0);
-        let raw_size = read_u32_le(entry, 16).unwrap_or(0) as usize;
-        let characteristics = read_u32_le(entry, 36).unwrap_or(0);
-        let size = if virtual_size != 0 {
-            virtual_size
-        } else {
-            raw_size
-        };
-        if characteristics & 0x2000_0000 != 0 && size != 0 {
-            sections.push((virtual_address, size));
-        }
-    }
-    if sections.is_empty() {
-        return Err("local shell32.dll: no executable sections found".to_string());
-    }
-    Ok(sections)
-}
-
-/// Looks up the RUNTIME_FUNCTION entry in the local module's `.pdata` and
-/// returns the function size in bytes.
-fn local_function_size(module_base: usize, function_rva: u32) -> Result<usize, String> {
+fn local_nt_headers(module_base: usize) -> Result<Vec<u8>, String> {
     let dos = read_local(module_base, 0x40);
     if dos.len() < 0x40 || &dos[0..2] != b"MZ" {
         return Err("local shell32.dll: invalid DOS header".to_string());
@@ -135,15 +90,19 @@ fn local_function_size(module_base: usize, function_rva: u32) -> Result<usize, S
     if nt.len() < 0x100 || &nt[0..4] != b"PE\0\0" {
         return Err("local shell32.dll: invalid PE header".to_string());
     }
-    let optional_header = 24usize;
-    let magic = read_u16_le(&nt, optional_header).ok_or("truncated optional header")?;
+    let magic = read_u16_le(&nt, 24).ok_or("truncated optional header")?;
     if magic != 0x20B {
         return Err(format!(
             "local shell32.dll: unsupported optional header magic 0x{magic:X}"
         ));
     }
-    let data_directory = optional_header + 112;
-    let exception_dir = data_directory + 3 * 8;
+    Ok(nt)
+}
+
+/// Returns all `(begin_rva, end_rva)` ranges from the local module's `.pdata`.
+fn local_pdata_ranges(module_base: usize) -> Result<Vec<(u32, u32)>, String> {
+    let nt = local_nt_headers(module_base)?;
+    let exception_dir = 24 + 112 + 3 * 8;
     let pdata_rva = read_u32_le(&nt, exception_dir).ok_or("truncated data directory")?;
     let pdata_size =
         read_u32_le(&nt, exception_dir + 4).ok_or("truncated data directory")? as usize;
@@ -152,21 +111,85 @@ fn local_function_size(module_base: usize, function_rva: u32) -> Result<usize, S
     }
 
     let pdata = read_local(module_base + pdata_rva as usize, pdata_size);
+    let mut ranges = Vec::with_capacity(pdata.len() / 12);
     for entry in pdata.chunks_exact(12) {
         let begin = read_u32_le(entry, 0).unwrap_or(0);
         let end = read_u32_le(entry, 4).unwrap_or(0);
-        if begin == function_rva && end > begin {
-            return Ok((end - begin) as usize);
+        if begin < end {
+            ranges.push((begin, end));
         }
     }
-    Err(format!(
-        "local shell32.dll: RVA 0x{function_rva:X} was not found in .pdata"
-    ))
+    Ok(ranges)
 }
 
-fn function_references_string_id(function_bytes: &[u8], id: u32) -> bool {
-    let needle = id.to_le_bytes();
-    function_bytes.windows(needle.len()).any(|w| w == needle)
+fn read_import_name(module_base: usize, name_rva: u32) -> String {
+    let raw = read_local(module_base + name_rva as usize, 256);
+    if raw.len() < 3 {
+        return String::new();
+    }
+    // IMAGE_IMPORT_BY_NAME: u16 hint followed by a NUL-terminated name.
+    let name_bytes = &raw[2..];
+    let end = name_bytes
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(name_bytes.len());
+    String::from_utf8_lossy(&name_bytes[..end]).into_owned()
+}
+
+/// Parses the local module's import directory and returns the IAT slot RVA
+/// for `function_name`.
+fn local_import_iat_rva(module_base: usize, function_name: &str) -> Result<u32, String> {
+    let nt = local_nt_headers(module_base)?;
+    let import_dir = 24 + 112 + 1 * 8;
+    let import_rva = read_u32_le(&nt, import_dir).ok_or("truncated import directory")?;
+    let import_size =
+        read_u32_le(&nt, import_dir + 4).ok_or("truncated import directory")? as usize;
+    if import_rva == 0 || import_size < 20 {
+        return Err("local shell32.dll: no import directory".to_string());
+    }
+
+    let max_descriptors = (import_size / 20).clamp(1, 1024);
+    for index in 0..max_descriptors {
+        let descriptor = read_local(module_base + import_rva as usize + index * 20, 20);
+        if descriptor.len() < 20 {
+            break;
+        }
+        let original_first_thunk = read_u32_le(&descriptor, 0).unwrap_or(0);
+        let name_rva = read_u32_le(&descriptor, 12).unwrap_or(0);
+        let first_thunk = read_u32_le(&descriptor, 16).unwrap_or(0);
+        if name_rva == 0 && first_thunk == 0 {
+            break;
+        }
+        if original_first_thunk == 0 || first_thunk == 0 {
+            continue;
+        }
+        let _dll_name = read_import_name(module_base, name_rva);
+        for thunk_index in 0..4096u32 {
+            let slot = original_first_thunk as usize + thunk_index as usize * 8;
+            let raw = read_local(module_base + slot, 8);
+            if raw.len() < 8 {
+                break;
+            }
+            let value = u64::from_le_bytes([
+                raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+            ]);
+            if value == 0 {
+                break;
+            }
+            // High bit set means import by ordinal, not by name.
+            if value & (1u64 << 63) != 0 {
+                continue;
+            }
+            let imported_name = read_import_name(module_base, value as u32);
+            if imported_name == function_name {
+                return Ok(first_thunk + thunk_index * 8);
+            }
+        }
+    }
+
+    Err(format!(
+        "local shell32.dll: import {function_name} was not found"
+    ))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -176,71 +199,101 @@ struct TestModeFunction {
     size: usize,
 }
 
-fn validate_test_mode_candidate(
-    target: &Target,
-    rva: u32,
-    prefix: &[u8],
-) -> Option<TestModeFunction> {
-    if prefix.len() < TEST_MODE_STRING_PROLOGUE.len()
-        || prefix[..TEST_MODE_STRING_PROLOGUE.len()] != *TEST_MODE_STRING_PROLOGUE
-    {
-        return None;
+/// Decodes a function and checks that it references both resource string
+/// ID 0x8140 ("Test Mode") and the IAT slot of LoadStringW.
+fn function_matches_test_mode(
+    module_base: usize,
+    function_rva: u32,
+    function_size: usize,
+    load_string_w_iat: u64,
+) -> bool {
+    let address = module_base + function_rva as usize;
+    let bytes = read_local(address, function_size);
+    let mut decoder = Decoder::with_ip(64, &bytes, address as u64, DecoderOptions::NONE);
+    let mut references_test_mode_id = false;
+    let mut calls_load_string_w = false;
+
+    while decoder.can_decode() {
+        let instruction = decoder.decode();
+        if instruction.is_invalid() {
+            return false;
+        }
+
+        match instruction.mnemonic() {
+            Mnemonic::Mov => {
+                if instruction.op0_kind() == OpKind::Register
+                    && instruction.op1_kind() == OpKind::Immediate32
+                    && instruction.immediate32() == TEST_MODE_STRING_ID
+                {
+                    references_test_mode_id = true;
+                }
+            }
+            Mnemonic::Call => {
+                if instruction.op0_kind() == OpKind::Memory
+                    && instruction.is_ip_rel_memory_operand()
+                    && instruction.ip_rel_memory_address() == load_string_w_iat
+                {
+                    calls_load_string_w = true;
+                }
+            }
+            _ => {}
+        }
+
+        if references_test_mode_id && calls_load_string_w {
+            return true;
+        }
     }
-    let size = local_function_size(target.shell32_base, rva).ok()?;
-    if size < CUSTOM_TEXT_STUB_PREFIX_LEN + 2 {
-        return None;
-    }
-    let address = target.shell32_base + rva as usize;
-    let function_bytes = read_local(address, size);
-    if !function_references_string_id(&function_bytes, TEST_MODE_STRING_ID) {
-        return None;
-    }
-    Some(TestModeFunction { rva, address, size })
+    false
 }
 
 /// Locates CDesktopWatermark::s_GetTestModeString:
-///   1. known RVA for 26100.9949 (validated prologue + string ID + .pdata size);
-///   2. fallback: scan executable sections of local shell32.dll for the
-///      prologue, then validate function size via .pdata and that the function
-///      references resource string ID 0x8140 ("Test Mode").
+///   1. known RVA for 26100.9949 validated semantically;
+///   2. fallback: enumerate functions from local `.pdata`, decode each, and
+///      look for the function that references resource string ID 0x8140 and
+///      calls LoadStringW via the shell32 IAT.
 fn locate_test_mode_string(target: &Target) -> Result<TestModeFunction, String> {
     let base = target.shell32_base;
+    let ranges = local_pdata_ranges(base)?;
+    let load_string_w_iat = (base + local_import_iat_rva(base, "LoadStringW")? as usize) as u64;
 
-    // Fast path: known RVA.
-    if let Ok(size) = local_function_size(base, KNOWN_TEST_MODE_STRING_RVA) {
-        if size >= TEST_MODE_STRING_PROLOGUE.len() {
-            let candidate = read_local(base + KNOWN_TEST_MODE_STRING_RVA as usize, size);
-            if let Some(function) =
-                validate_test_mode_candidate(target, KNOWN_TEST_MODE_STRING_RVA, &candidate)
+    // Fast path: known RVA (set PATCH_SHELL32_FORCE_SCAN=1 to test fallback).
+    let force_scan = std::env::var_os("PATCH_SHELL32_FORCE_SCAN").is_some();
+    if !force_scan {
+        if let Some(&(begin, end)) = ranges
+            .iter()
+            .find(|&&(begin, _)| begin == KNOWN_TEST_MODE_STRING_RVA)
+        {
+            let size = (end - begin) as usize;
+            if size >= CUSTOM_TEXT_STUB_PREFIX_LEN + 2
+                && function_matches_test_mode(base, begin, size, load_string_w_iat)
             {
-                return Ok(function);
+                return Ok(TestModeFunction {
+                    rva: begin,
+                    address: base + begin as usize,
+                    size,
+                });
             }
         }
     }
 
-    // Signature scan over executable sections.
-    for (section_rva, section_size) in local_executable_sections(base)? {
-        let bytes = read_local(base + section_rva as usize, section_size);
-        if bytes.len() < TEST_MODE_STRING_PROLOGUE.len() {
+    // Fallback: decode every .pdata function and check semantics.
+    for &(begin, end) in &ranges {
+        let size = (end - begin) as usize;
+        if size < CUSTOM_TEXT_STUB_PREFIX_LEN + 2 {
             continue;
         }
-        for offset in 0..=(bytes.len() - TEST_MODE_STRING_PROLOGUE.len()) {
-            if bytes[offset..offset + TEST_MODE_STRING_PROLOGUE.len()] != *TEST_MODE_STRING_PROLOGUE
-            {
-                continue;
-            }
-            let Some(rva) = section_rva.checked_add(offset as u32) else {
-                continue;
-            };
-            if let Some(function) = validate_test_mode_candidate(target, rva, &bytes[offset..]) {
-                return Ok(function);
-            }
+        if function_matches_test_mode(base, begin, size, load_string_w_iat) {
+            return Ok(TestModeFunction {
+                rva: begin,
+                address: base + begin as usize,
+                size,
+            });
         }
     }
 
     Err(format!(
         "unsupported shell32.dll build: cannot locate CDesktopWatermark::s_GetTestModeString \
-         (known RVA 0x{KNOWN_TEST_MODE_STRING_RVA:X} and signature scan failed)"
+         (known RVA 0x{KNOWN_TEST_MODE_STRING_RVA:X} and semantic .pdata scan failed)"
     ))
 }
 
@@ -416,7 +469,7 @@ pub fn apply(target: &Target, options: &PatchOptions) -> Result<(), String> {
 
     let mut stub = [0u8; 24];
     read_remote(process, remote_query_addr, &mut stub)?;
-    let syscall_number = u32::from_le_bytes([stub[4], stub[5], stub[6], stub[7]]);
+    let syscall_number = parse_syscall_stub(&stub)?;
     println!(
         "[+] ntdll!NtQuerySystemInformation @ 0x{:X} (RVA 0x{:X}), syscall=0x{:X}",
         remote_query_addr, target.query_rva, syscall_number

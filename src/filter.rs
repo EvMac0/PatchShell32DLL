@@ -1,6 +1,9 @@
 //! Generation and recognition of the x64 inline-hook bytes.
 //!
-//! Pure byte manipulation: no Win32 calls in this module.
+//! Also contains small x86-64 decoding helpers (via iced-x86). No Win32 calls
+//! in this module.
+
+use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
 
 use crate::winapi::{CODEINTEGRITY_OPTION_DEBUGMODE_ENABLED, CODEINTEGRITY_OPTION_TESTSIGN};
 
@@ -177,6 +180,46 @@ pub fn build_absolute_jump(target: u64) -> [u8; 12] {
     patch
 }
 
+/// Parses a Windows x64 syscall stub (`NtQuerySystemInformation`) and returns
+/// the syscall number from `mov eax, imm32` preceding `syscall`.
+///
+/// Decoding is instruction-aware, so it tolerates extra instrumentation
+/// instructions, branch layout changes, etc.
+pub fn parse_syscall_stub(bytes: &[u8]) -> Result<u32, String> {
+    let mut decoder = Decoder::with_ip(64, bytes, 0, DecoderOptions::NONE);
+    let mut syscall_number: Option<u32> = None;
+
+    while decoder.can_decode() {
+        let instruction = decoder.decode();
+        if instruction.is_invalid() {
+            return Err(format!(
+                "invalid instruction in syscall stub at +0x{:X}",
+                instruction.ip()
+            ));
+        }
+
+        match instruction.mnemonic() {
+            Mnemonic::Mov => {
+                if instruction.op0_kind() == OpKind::Register
+                    && instruction.op0_register() == Register::EAX
+                    && instruction.op1_kind() == OpKind::Immediate32
+                {
+                    syscall_number = Some(instruction.immediate32());
+                }
+            }
+            Mnemonic::Syscall => {
+                return syscall_number.ok_or_else(|| {
+                    "syscall instruction found without preceding mov eax, imm32".to_string()
+                });
+            }
+            Mnemonic::Ret => break,
+            _ => {}
+        }
+    }
+
+    Err("no syscall instruction found in the syscall stub".to_string())
+}
+
 /// If the first bytes are our `mov rax, imm64; jmp rax` hook, return the
 /// absolute address of the filter stub.
 pub fn hooked_filter_address(stub: &[u8]) -> Option<usize> {
@@ -242,6 +285,38 @@ mod tests {
             0x4C, 0x8B, 0xD1, 0xB8, 0x36, 0x00, 0x00, 0x00, 0xF6, 0x04, 0x25, 0x08,
         ];
         assert_eq!(hooked_filter_address(&original), None);
+    }
+
+    #[test]
+    fn parses_ntquery_system_information_syscall_stub() {
+        let stub = [
+            0x4C, 0x8B, 0xD1, // mov r10, rcx
+            0xB8, 0x36, 0x00, 0x00, 0x00, // mov eax, 0x36
+            0xF6, 0x04, 0x25, 0x08, 0x03, 0xFE, 0x7F, 0x01, // test byte [7FFE0308], 1
+            0x75, 0x03, // jne +3
+            0x0F, 0x05, // syscall
+            0xC3, // ret
+            0xCD, 0x2E, // int 0x2E
+            0xC3, // ret
+        ];
+        assert_eq!(parse_syscall_stub(&stub), Ok(0x36));
+    }
+
+    #[test]
+    fn parses_stub_with_extra_instructions() {
+        // Some Windows builds have extra instructions before mov eax, imm32.
+        let mut stub = Vec::new();
+        stub.extend_from_slice(&[0xF3, 0x0F, 0x1E, 0xFA]); // endbr64
+        stub.extend_from_slice(&[0x4C, 0x8B, 0xD1]); // mov r10, rcx
+        stub.extend_from_slice(&[0xB8, 0x55, 0x01, 0x00, 0x00]); // mov eax, 0x155
+        stub.extend_from_slice(&[0x0F, 0x05, 0xC3]); // syscall; ret
+        assert_eq!(parse_syscall_stub(&stub), Ok(0x155));
+    }
+
+    #[test]
+    fn rejects_stub_without_syscall() {
+        let junk = [0x90, 0x90, 0xC3, 0xCC];
+        assert!(parse_syscall_stub(&junk).is_err());
     }
 
     #[test]

@@ -8,6 +8,9 @@ description = "Inline-hooks ntdll!NtQuerySystemInformation inside explorer.exe t
 name = "patch-shell32-watermark"
 path = "src/main.rs"
 
+[dependencies]
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder"] }
+
 [profile.release]
 opt-level = "s"
 lto = true

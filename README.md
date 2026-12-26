@@ -159,12 +159,18 @@ name and build lines are left untouched. The maximum text length is
 `(267 - 28) / 2 - 1 = 118` UTF-16 code units (narrow ASCII characters count as
 one unit).
 
-The function is located robustly: first the known RVA is validated
-(prologue, `.pdata` function size, and a reference to string resource ID
-`0x8140`); if that fails, executable sections of the locally mapped
-`shell32.dll` are scanned for the function prologue, and every candidate is
-validated the same way. The function size used for the stub and for undo is
-taken from the local module's `.pdata`, not hardcoded.
+The function is located robustly using the `iced-x86` decoder: first the known
+RVA is validated semantically; if that fails, all function ranges from the
+local module's `.pdata` are enumerated, each function is decoded, and the one
+that references string resource ID `0x8140` (`mov ..., 0x8140`) and calls
+`LoadStringW` via the shell32 IAT is selected. The function size used for the
+stub and for undo is taken from `.pdata`, not hardcoded. Set
+`PATCH_SHELL32_FORCE_SCAN=1` to test the semantic fallback even when the known
+RVA is valid.
+
+The `NtQuerySystemInformation` stub is also decoded with `iced-x86`: the
+syscall number is taken from the decoded `mov eax, imm32` preceding
+`syscall`, instead of a fixed byte offset.
 
 `--undo` detects either patch (ntdll hook, custom-text stub, or both):
 suspends the threads, restores the original bytes from the local
