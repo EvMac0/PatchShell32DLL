@@ -1,0 +1,14 @@
+[package]
+name = "patch-shell32-watermark"
+version = "0.1.0"
+edition = "2021"
+description = "Inline-hooks ntdll!NtQuerySystemInformation inside explorer.exe to hide the Windows test-signing desktop watermark"
+
+[[bin]]
+name = "patch-shell32-watermark"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
