@@ -206,3 +206,4 @@ already installed; `--undo --dry-run` shows what would be restored.
   allocated in the process (ACG/CIG), the tool returns an error.
 - The patch only lasts until `explorer.exe` restarts.
 - The tool does not affect other watermarks (e.g. "Activate Windows").
+- Developed with AI assistance and tested on Windows 11 26100.9949 x64.
